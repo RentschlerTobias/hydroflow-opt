@@ -29,6 +29,7 @@ from hydroflow_opt.config import (
     ExecutionConfig,
     FlowOptConfig,
     OptimizationConfig,
+    RLConfig,
     resolve_runtime_config,
 )
 from hydroflow_opt.models import (
@@ -45,6 +46,14 @@ from hydroflow_opt.results import (
     result_from_json,
     result_to_json,
     write_result,
+)
+from hydroflow_opt.rl.islands import (
+    build_observation,
+    fitness_scale,
+    island_best,
+    progress_reward,
+    relative_advantage,
+    stagnation_update,
 )
 
 _MANIFEST_SCHEMA = 1
@@ -175,6 +184,7 @@ def resume_optimization(
         config.scratch_dir,
         config.scratch_mode,
         config.scratch_dir_template,
+        optimization=config.optimization,
     )
     compatibility_warnings = _provenance_warnings(
         manifest["provenance"][-1], provenance
@@ -320,23 +330,66 @@ def _continue_optimization(
         pg.mp_island.resize_pool(workers)
     _initialize_populations(config, manifest, checkpoint, pg, backend)
 
+    rl_enabled = _is_rl_enabled(optimization)
+    controller: Any = None
+    space: Any = None
+    if rl_enabled:
+        # The controller is a parent-process object. It is created only
+        # after every island has a population, because its first
+        # observation and fitness scale come from those populations.
+        _ensure_rl_state(checkpoint, optimization)
+        _save_checkpoint(config.run_dir, checkpoint)
+        space = case_from_name(config.case_name).parameter_space(
+            config.case_options
+        )
+        controller = _prepare_controller(config, checkpoint, manifest)
+
     completed_generation = min(
         int(item["generation"]) for item in checkpoint["islands"]
     )
     for generation in range(
         completed_generation + 1, optimization.generations + 1
     ):
+        plans = None
+        actions: list[dict[str, Any]] = []
+        if rl_enabled:
+            assert controller is not None and space is not None
+            plans, actions = _rl_plan(
+                config,
+                checkpoint,
+                controller,
+                generation,
+                space,
+            )
         archipelago = _build_archipelago(
-            config, manifest, checkpoint, generation, pg, backend
+            config,
+            manifest,
+            checkpoint,
+            generation,
+            pg,
+            backend,
+            plans=plans,
         )
         archipelago.evolve()
         archipelago.wait_check()
-        checkpoint["islands"] = [
+        new_states = [
             _population_state(
                 archipelago[index].get_population(), index, generation
             )
             for index in range(optimization.islands)
         ]
+        if rl_enabled:
+            assert controller is not None
+            _rl_finish_generation(
+                config,
+                checkpoint,
+                controller,
+                generation,
+                actions,
+                new_states,
+                manifest,
+            )
+        checkpoint["islands"] = new_states
         checkpoint["migrants_db"] = _serialize_migrants(
             archipelago.get_migrants_db()
         )
@@ -448,6 +501,342 @@ def _initialize_populations(
                 worker.wait()
 
 
+def _is_rl_enabled(optimization: OptimizationConfig) -> bool:
+    """Return whether this run uses the RL island meta-controller.
+
+    The MVP has pure DE and pure RL runs. Keeping the predicate in one
+    place makes it obvious that mixed islands are intentionally absent.
+    """
+    return optimization.algorithm == "rl"
+
+
+def _ensure_rl_state(
+    checkpoint: dict[str, Any],
+    optimization: OptimizationConfig,
+) -> None:
+    """Create or repair the RL block of an optimization checkpoint.
+
+    The block holds everything that is not part of an island population:
+    the policy location, the reward bookkeeping, the per-island
+    observations and the action log. A fresh run creates it after the
+    initial populations exist, because the observation needs their
+    fitness values. A resume keeps every existing value and only fills
+    keys that a newer version added.
+
+    Steps:
+      1. Compute defaults from the current island populations.
+      2. Create ``checkpoint["rl"]`` if it is missing.
+      3. Fill missing top-level keys without touching existing actions,
+         island bests or stagnation counters.
+      4. Fill missing nested RNG counters for an older checkpoint.
+    """
+    assert optimization.seed is not None
+    states = checkpoint["islands"]
+    if not states:
+        raise ValueError("RL state requires initialized islands")
+
+    base_seed = _derived_seed(optimization.seed, "rl", 0, 0)
+    defaults: dict[str, Any] = {
+        "schema_version": 1,
+        "policy_id": optimization.rl.policy.upper(),
+        "model_file": "optimization/rl/policy.zip",
+        "buffer_file": "optimization/rl/policy-buffer.pkl",
+        "weights_hash": None,
+        "buffer_size": 0,
+        "rng_state": {
+            "base_seed": base_seed,
+            "act_calls": 0,
+            "train_calls": 0,
+        },
+        "fitness_scale": fitness_scale(states),
+        "island_best": [island_best(state) for state in states],
+        "stagnation": [0] * len(states),
+        "actions": [],
+    }
+
+    state = checkpoint.get("rl")
+    if not isinstance(state, dict):
+        state = {}
+        checkpoint["rl"] = state
+
+    for key, value in defaults.items():
+        state.setdefault(key, value)
+
+    rng = state.get("rng_state")
+    if not isinstance(rng, dict):
+        rng = {}
+        state["rng_state"] = rng
+    for key, value in defaults["rng_state"].items():
+        rng.setdefault(key, value)
+
+
+def _prepare_controller(
+    config: FlowOptConfig,
+    checkpoint: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+) -> Any:
+    """Load or create the off-policy controller for this run.
+
+    The controller is imported lazily: a DE run must remain usable
+    without Gymnasium, Stable-Baselines3 or torch. The checkpoint stores
+    run-relative paths and nested RNG counters; the controller expects
+    the counters flattened into its own state dictionary.
+
+    Steps:
+      1. Map the TOML RL settings onto ``ControllerConfig``.
+      2. Flatten ``rng_state`` into seed, act_calls and train_calls.
+      3. Warn when the checkpoint names a policy file that is gone.
+      4. Load or create the model, restore counters and seed.
+      5. Save immediately so the checkpoint has a concrete weight hash.
+      6. Publish the hash in the checkpoint and the latest provenance.
+    """
+    from hydroflow_opt.rl.controller import (
+        ControllerConfig,
+        RLController,
+    )
+
+    optimization = config.optimization
+    assert optimization is not None and optimization.seed is not None
+    settings = optimization.rl
+    controller_config = ControllerConfig(
+        policy=settings.policy,
+        learning_rate=settings.learning_rate,
+        batch_size=settings.batch_size,
+        buffer_size=settings.buffer_size,
+        learning_starts=settings.learning_starts,
+        learning_steps=settings.learning_steps,
+        reward_window=settings.reward_window,
+        net_arch=settings.net_arch,
+        replay_buffer=settings.replay_buffer,
+        device=settings.device,
+        train=settings.train,
+        model_file=settings.model_file,
+    )
+
+    rl_state = checkpoint["rl"]
+    rng = rl_state.get("rng_state", {})
+    controller_state = {
+        **rl_state,
+        "seed": rng.get(
+            "base_seed",
+            _derived_seed(optimization.seed, "rl", 0, 0),
+        ),
+        "act_calls": rng.get("act_calls", 0),
+        "train_calls": rng.get("train_calls", 0),
+    }
+
+    model_file = controller_state.get("model_file")
+    if isinstance(model_file, str) and model_file:
+        model_path = Path(model_file)
+        if not model_path.is_absolute():
+            model_path = config.run_dir / model_path
+        if not model_path.exists():
+            warnings.warn(
+                f"RL policy checkpoint {model_path} is missing; "
+                "creating a fresh policy",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    controller = RLController.load_or_create(
+        controller_config,
+        config.run_dir,
+        controller_state["seed"],
+        checkpoint_state=controller_state,
+    )
+    digest = controller.save()
+    rl_state["weights_hash"] = digest
+    rl_state["buffer_size"] = controller.buffer_size()
+    rl_state["schema_version"] = 1
+    rl_state["policy_id"] = controller_config.policy.upper()
+
+    if manifest is not None:
+        provenance = manifest.get("provenance")
+        if isinstance(provenance, list) and provenance:
+            latest = provenance[-1]
+            if isinstance(latest, dict):
+                rl_provenance = latest.get("rl")
+                if isinstance(rl_provenance, dict):
+                    rl_provenance["weights_hash"] = digest
+
+    return controller
+
+
+def _rl_plan(
+    config: FlowOptConfig,
+    checkpoint: dict[str, Any],
+    controller: Any,
+    generation: int,
+    space: Any,
+) -> tuple[dict[int, Any], list[dict[str, Any]]]:
+    """Ask the controller for one DE plan per island.
+
+    Each island contributes one observation and one action. The
+    observation is stored exactly as it was passed to ``act`` so the
+    transition recorded after the generation is the one the policy
+    actually saw.
+
+    Steps:
+      1. Build the six-value observation from the island checkpoint.
+      2. Act with a seed derived from island and generation.
+      3. Decode a continuous action, or index the DQN preset table.
+      4. Return the plans keyed by island and a JSON-safe action log.
+    """
+    optimization = config.optimization
+    assert optimization is not None and optimization.seed is not None
+    rl_state = checkpoint["rl"]
+
+    from hydroflow_opt.rl.env import (
+        ACTION_PRESETS,
+        decode_continuous_action,
+    )
+
+    plans: dict[int, Any] = {}
+    actions: list[dict[str, Any]] = []
+    for island, state in enumerate(checkpoint["islands"]):
+        observation = build_observation(
+            state,
+            previous_best=rl_state["island_best"][island],
+            stagnation=rl_state["stagnation"][island],
+            generation=generation,
+            horizon=optimization.generations,
+            scale=rl_state["fitness_scale"],
+            lower_bounds=space.lower_bounds,
+            upper_bounds=space.upper_bounds,
+        )
+        action = controller.act(
+            observation,
+            seed=_derived_seed(
+                optimization.seed, "rl", island, generation
+            ),
+        )
+
+        if optimization.rl.policy.upper() == "DQN":
+            index = int(action)
+            de_action = ACTION_PRESETS[index]
+            raw_action: int | list[float] = index
+        else:
+            de_action = decode_continuous_action(action)
+            raw_action = [float(value) for value in action]
+
+        plans[island] = de_action
+        actions.append(
+            {
+                "generation": generation,
+                "island": island,
+                "action": raw_action,
+                "de_action": {
+                    "label": de_action.label,
+                    "f": de_action.f,
+                    "cr": de_action.cr,
+                    "variant": de_action.variant,
+                },
+                "observation": [
+                    float(value) for value in observation
+                ],
+            }
+        )
+
+    return plans, actions
+
+
+def _rl_finish_generation(
+    config: FlowOptConfig,
+    checkpoint: dict[str, Any],
+    controller: Any,
+    generation: int,
+    actions: list[dict[str, Any]],
+    new_states: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> None:
+    """Record one generation, update bookkeeping and persist the policy.
+
+    The reward is computed once per island from the old and new best
+    fitness. Advantages are centered across islands so a large objective
+    scale does not swamp the critic. The policy is saved after every
+    generation; a crash then loses at most the in-flight generation.
+
+    Steps:
+      1. Compute raw progress and centered advantage per island.
+      2. Record one transition per stored action with its island reward.
+      3. Add before/after fitness and reward fields to the action log.
+      4. Update island bests, stagnation counters and the fitness scale.
+      5. Append the actions to the run log.
+      6. Call ``learn`` when the reward window is due.
+      7. Save the policy and merge the controller state into the
+         checkpoint, keeping the RNG counters nested.
+    """
+    optimization = config.optimization
+    assert optimization is not None and optimization.seed is not None
+    rl_state = checkpoint["rl"]
+
+    previous_bests = list(rl_state["island_best"])
+    if len(previous_bests) != len(new_states):
+        raise RuntimeError("RL island best list has the wrong length")
+
+    new_bests = [island_best(state) for state in new_states]
+    raw = [
+        progress_reward(previous_bests[island], new_bests[island])
+        for island in range(len(new_states))
+    ]
+    advantage = relative_advantage(raw)
+
+    for entry in actions:
+        island = int(entry["island"])
+        reward = float(advantage[island])
+        controller.record(entry["observation"], entry["action"], reward)
+        entry["f_before"] = float(previous_bests[island])
+        entry["f_after"] = float(new_bests[island])
+        entry["reward_raw"] = float(raw[island])
+        entry["reward"] = reward
+
+    previous_stagnation = list(rl_state["stagnation"])
+    rl_state["island_best"] = [float(value) for value in new_bests]
+    rl_state["stagnation"] = [
+        stagnation_update(
+            previous_bests[island],
+            new_bests[island],
+            previous_stagnation[island],
+        )
+        for island in range(len(new_states))
+    ]
+    rl_state["fitness_scale"] = fitness_scale(new_states)
+    rl_state["actions"].extend(actions)
+
+    if generation % optimization.rl.reward_window == 0:
+        controller.learn(
+            seed=_derived_seed(
+                optimization.seed, "rl", "learn", generation
+            )
+        )
+
+    digest = controller.save()
+    state = controller.checkpoint_state()
+    for key in (
+        "schema_version",
+        "policy_id",
+        "model_file",
+        "buffer_file",
+        "weights_hash",
+        "buffer_size",
+    ):
+        if key in state:
+            rl_state[key] = state[key]
+    rl_state["rng_state"] = {
+        "base_seed": state["seed"],
+        "act_calls": state["act_calls"],
+        "train_calls": state["train_calls"],
+    }
+
+    provenance = manifest.get("provenance")
+    if isinstance(provenance, list) and provenance:
+        latest = provenance[-1]
+        if isinstance(latest, dict):
+            rl_provenance = latest.get("rl")
+            if isinstance(rl_provenance, dict):
+                rl_provenance["weights_hash"] = digest
+
+
 def _build_archipelago(
     config: FlowOptConfig,
     manifest: dict[str, Any],
@@ -455,6 +844,7 @@ def _build_archipelago(
     generation: int,
     pg: Any,
     backend: EvaluationBackend | None,
+    plans: dict[int, Any] | None = None,
 ) -> Any:
     optimization = config.optimization
     assert optimization is not None and optimization.seed is not None
@@ -476,13 +866,29 @@ def _build_archipelago(
         population = pg.population(problem)
         for vector, fitness in zip(state["x"], state["f"], strict=True):
             population.push_back(vector, fitness)
+        # RL islands use the plan selected from the current island
+        # state. DE islands keep the configured F/CR and the pygmo
+        # default variant=2. Passing variant explicitly for DE does not
+        # change its results; it only makes the two branches symmetric.
+        plan = None if plans is None else plans.get(island)
+        if plan is None:
+            differential_weight = optimization.differential_weight
+            crossover_rate = optimization.crossover_rate
+            variant = 2
+            purpose = "de"
+        else:
+            differential_weight = plan.f
+            crossover_rate = plan.cr
+            variant = plan.variant
+            purpose = "rl"
         algorithm = pg.algorithm(
             pg.de(
                 gen=1,
-                F=optimization.differential_weight,
-                CR=optimization.crossover_rate,
+                F=differential_weight,
+                CR=crossover_rate,
+                variant=variant,
                 seed=_derived_seed(
-                    optimization.seed, "de", island, generation
+                    optimization.seed, purpose, island, generation
                 ),
             )
         )
@@ -613,6 +1019,17 @@ def _write_final_state(run_dir: Path, checkpoint: dict[str, Any]) -> None:
         optimization_dir / "champions.json",
         {"schema_version": 1, "islands": champions, "overall": overall},
     )
+    rl_state = checkpoint.get("rl")
+    if isinstance(rl_state, dict):
+        _atomic_json(
+            optimization_dir / "rl" / "actions.json",
+            {
+                "schema_version": 1,
+                "policy": rl_state.get("policy_id"),
+                "weights_hash": rl_state.get("weights_hash"),
+                "actions": rl_state.get("actions", []),
+            },
+        )
 
 
 def _validate_optimization(config: FlowOptConfig) -> None:
@@ -623,6 +1040,31 @@ def _validate_optimization(config: FlowOptConfig) -> None:
             "optimization.islands must not exceed "
             "resources.concurrent_evaluations"
         )
+    if config.optimization.algorithm == "rl":
+        # Check optional dependencies before a run directory is created,
+        # so a missing RL extra cannot leave a half-prepared run behind.
+        _require_rl_dependencies()
+
+
+def _require_rl_dependencies() -> None:
+    """Fail early when the RL extra is not importable.
+
+    The base package only needs numpy and pygmo. Gymnasium and
+    Stable-Baselines3 are optional, and importing them for a DE run
+    would slow every start and may fail on clusters without torch.
+
+    Steps:
+      1. Import each optional module by name.
+      2. Convert an ImportError into one actionable RuntimeError.
+    """
+    try:
+        import gymnasium  # noqa: F401
+        import stable_baselines3  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "optimization.algorithm='rl' requires the optional 'rl' "
+            "extra: pip install 'hydroflow-opt[rl]'"
+        ) from exc
 
 
 def _prepare_new_optimization_run(
@@ -682,6 +1124,7 @@ def _new_manifest(
         config.scratch_dir,
         config.scratch_mode,
         config.scratch_dir_template,
+        optimization=config.optimization,
     )
     provenance["started_at"] = _now()
     return {
@@ -747,6 +1190,15 @@ def _config_from_manifest(run_dir: Path, raw: dict[str, Any]) -> FlowOptConfig:
     scratch_base = (
         Path(base_directory) if base_directory is not None else run_dir
     )
+
+    # Manifests from before the RL controller have no algorithm or rl
+    # table. Rebuild the nested dataclass explicitly so those runs still
+    # load with the MVP defaults.
+    optimization_raw = dict(raw["optimization"])
+    rl_raw = optimization_raw.pop("rl", None)
+    rl = RLConfig(**rl_raw) if isinstance(rl_raw, dict) else RLConfig()
+    optimization = OptimizationConfig(**optimization_raw, rl=rl)
+
     return FlowOptConfig(
         run_dir=run_dir,
         scratch_dir=run_dir / "scratch",
@@ -761,7 +1213,7 @@ def _config_from_manifest(run_dir: Path, raw: dict[str, Any]) -> FlowOptConfig:
                 "stage_timeout_seconds"
             ),
         ),
-        optimization=OptimizationConfig(**raw["optimization"]),
+        optimization=optimization,
         scratch_dir_template=template,
         scratch_dir_base=scratch_base,
         scratch_mode=raw.get("scratch_mode", "shared"),
@@ -774,8 +1226,9 @@ def _provenance(
     scratch_dir: Path,
     scratch_mode: str = "shared",
     scratch_template: str | None = None,
+    optimization: OptimizationConfig | None = None,
 ) -> dict[str, Any]:
-    return {
+    provenance: dict[str, Any] = {
         "python": platform.python_version(),
         "platform": platform.platform(),
         "execution_backend": backend_name,
@@ -797,6 +1250,15 @@ def _provenance(
         },
         "case_plugin": _plugin_version(case),
     }
+    if optimization is not None and optimization.algorithm == "rl":
+        provenance["rl"] = {
+            "stable_baselines3": _package_version("stable-baselines3"),
+            "gymnasium": _package_version("gymnasium"),
+            "torch": _package_version("torch"),
+            "policy": optimization.rl.policy.upper(),
+            "weights_hash": None,
+        }
+    return provenance
 
 
 def _package_version(name: str) -> str:
@@ -832,6 +1294,36 @@ def _provenance_warnings(
             messages.append(
                 f"resume environment differs for {label}: "
                 f"{previous.get(label)!r} -> {current.get(label)!r}"
+            )
+
+    # The RL weights hash changes after every generation, so it says
+    # nothing about the environment on resume. Compare the remaining RL
+    # provenance fields (library versions, policy id) only.
+    previous_rl = previous.get("rl")
+    current_rl = current.get("rl")
+    if previous_rl is not None or current_rl is not None:
+        previous_versions = (
+            {
+                key: value
+                for key, value in previous_rl.items()
+                if key != "weights_hash"
+            }
+            if isinstance(previous_rl, dict)
+            else previous_rl
+        )
+        current_versions = (
+            {
+                key: value
+                for key, value in current_rl.items()
+                if key != "weights_hash"
+            }
+            if isinstance(current_rl, dict)
+            else current_rl
+        )
+        if previous_versions != current_versions:
+            messages.append(
+                "resume environment differs for rl: "
+                f"{previous_versions!r} -> {current_versions!r}"
             )
     return messages
 
@@ -889,9 +1381,35 @@ def _validate_checkpoint(
         if any(len(fitness) != 1 for fitness in state.get("f", [])):
             raise ValueError("checkpoint fitness dimension is incompatible")
 
+    # The RL block is optional so checkpoints from DE runs and from
+    # versions before the controller stay valid. When present, validate
+    # only the cheap structural invariants; model files and weights
+    # hashes are deliberately not required because a missing policy is
+    # recoverable and creates a fresh model.
+    rl_state = checkpoint.get("rl")
+    if rl_state is not None:
+        if not isinstance(rl_state, dict):
+            raise ValueError("checkpoint rl state must be an object")
+        if rl_state.get("schema_version") != 1:
+            raise ValueError("unsupported checkpoint rl schema")
+        policy_id = str(rl_state.get("policy_id", "")).upper()
+        if policy_id not in {"SAC", "TD3", "DQN"}:
+            raise ValueError("checkpoint rl policy id is incompatible")
+        if not isinstance(rl_state.get("actions", []), list):
+            raise ValueError("checkpoint rl actions must be a list")
+        for key in ("island_best", "stagnation"):
+            values = rl_state.get(key)
+            if values is not None and (
+                not isinstance(values, list)
+                or len(values) != optimization.islands
+            ):
+                raise ValueError(
+                    f"checkpoint rl {key} length is incompatible"
+                )
+
 
 def _derived_seed(
-    base: int, purpose: str, island: int, generation: int
+    base: int, purpose: str, island: int | str, generation: int
 ) -> int:
     value = f"{base}:{purpose}:{island}:{generation}".encode()
     return int.from_bytes(hashlib.sha256(value).digest()[:4], "big")

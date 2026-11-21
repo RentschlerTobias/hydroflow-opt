@@ -1,5 +1,6 @@
 """TOML configuration for case runs and pygmo island optimization."""
 
+import math
 import os
 import tomllib
 from collections.abc import Mapping
@@ -37,149 +38,168 @@ class ExecutionConfig:
 
 
 @dataclass(frozen=True)
-class DEConfig:
-    """
-    Settings for the differential-evolution optimizer
-    DE is the default and the only algorithm that needs no optional
-    dependency. It mutates a base vector with the weighted difference
-    of two population members and crosses the result with the target.
-
-    differential_weight (F)
-    Mutation scale in [0, 2], usually 0.5 to 1.0. Small values make
-    short, cautious steps and converge slowly; large values take
-    long steps that explore faster but can jump out of a good basin.
-    Above 1.0 the difference is amplified and the search becomes
-    aggressive.
-
-    crossover_rate (CR)
-    Probability that one component is taken from the mutant instead
-    of the target, in [0, 1]. 0 keeps the target, 1 replaces every
-    component (pure mutation). High values converge fast and lose
-    diversity; low values keep more of the parent and search more
-    locally.
-    """
-
-    differential_weight:    float = 0.8
-    crossover_rate:         float = 0.9
-
-@dataclass(frozen=True)
 class RLConfig:
-    """Settings for the reinforcement based optimization.
+    """Settings for the off-policy island meta-controller.
 
-    One RL island wraps every individual of its population in a
-    one-step Gymnasium environment, lets a Stable-Baselines3 policy
-    propose one design per individual, evaluates each proposal once,
-    and keeps the better of parent and proposal. The policy sees the
-    normalized design plus the scaled objective and predicts a delta
-    around the parent, scaled by step_scale and the box width.
+    The controller does not propose design vectors. It chooses the DE
+    settings (F, CR and variant) for the next generation of one island.
+    Each generation therefore produces exactly one transition per
+    island, which is far too little data for an on-policy learner.
+    SAC, TD3 and DQN are off-policy: they keep a replay buffer and reuse
+    every expensive generation many times instead of discarding it
+    after one update.
 
-    Each generation evaluates exactly population_size designs, so an
-    RL island costs the same number of CFD runs as a DE island.
+    SAC and TD3 act in the continuous space ``(F, CR, variant)``. DQN
+    is discrete and selects one of the eight presets from
+    ``hydroflow_opt.rl.env.ACTION_PRESETS``. ``reward_window`` is a
+    runner concept: the controller performs its gradient steps only
+    every N generations, which gives the replay buffer time to collect
+    new transitions and keeps the CPU cost predictable.
 
-    Which fields matter depends on the learner: SAC and TD3 use
-    batch_size, buffer_size, learning_starts and replay_buffer; PPO
-    uses only batch_size, capped at population_size.
+    The policy is persisted under ``<run_dir>/optimization/rl``. It is
+    never stored inside a pygmo island worker, because those objects are
+    pickled on every evolve call.
 
-    algorithm
-        Learner class. All three act in continuous action spaces and
-        fit the Box action space of DesignEnv.
-
-        "sac" (default)
-            Soft Actor-Critic, off-policy. Learns from a replay buffer,
-            so every expensive evaluation is reused many times. The
-            best sample efficiency of the three, which matters when one
-            step is one CFD run. Costs a replay buffer in memory and on
-            disk; the stochastic policy needs no extra exploration
-            tuning. Use it unless there is a reason not to.
-
-        "td3"
-            Twin Delayed DDPG, off-policy and deterministic. Similar
-            sample efficiency to SAC and often sharper once it
-            converges, but more sensitive to hyperparameters and to its
-            exploration noise, and it can collapse on small buffers.
-            Use it for comparison when SAC plateaus.
-
-        "ppo"
-            Proximal Policy Optimization, on-policy. Very stable and
-            simple, but discards each rollout after the update, so it
-            needs far more environment steps. Here n_steps is fixed to
-            population_size, i.e. exactly one update per generation,
-            which is the least sample-efficient setting. Use it as a
-            baseline or when SAC and TD3 are unstable.
-
-    learning_rate
-        Step size of the optimizer. 3e-4 is the SB3 default. Lower is
-        slower but steadier; higher learns faster and can diverge.
-
-    batch_size
-        Transitions per gradient step for SAC and TD3. Should stay well
-        below buffer_size. PPO caps it at population_size.
-
-    buffer_size
-        Replay-buffer capacity in transitions for SAC and TD3. Must hold
-        at least several generations. Ignored by PPO.
-
-    learning_starts
-        Steps collected with a random policy before the first gradient
-        update, so the critic does not overfit the first few designs.
-        Should be at least batch_size; a multiple of population_size
-        keeps the warm-up aligned with generations.
-
-    net_arch
-        Hidden layer sizes of the MLP actor and critic. (64, 64) is
-        enough for about 30 normalized inputs. Wider layers cost CPU
-        time per update without buying accuracy when the budget is
-        dominated by CFD.
-
-    step_scale
-        Fraction of the box width that one unit of action may cover
-        (sigma in decode_action). 0.1 means at most +-10% of each
-        parameter range per proposal. Small values refine locally, large
-        values explore globally. Proposals are clipped to the bounds, so
-        a value that is too large shows up as many clipped designs.
-
-    replay_buffer
-        Persist and restore the SAC or TD3 replay buffer next to the
-        model. Needed for an exact off-policy resume; the file grows
-        with buffer_size. Ignored by PPO.
-
-    device
-        Torch device: "cpu" or "cuda" (optionally "cuda:N"). The network
-        is tiny, so CPU is usually as fast and leaves the GPU to CFD.
-        With "cuda" every RL island pins itself to one GPU by island
-        index.
-
-    train
-        False freezes the policy: proposals are still evaluated, but no
-        gradient step is taken. Useful for ablations and for measuring
-        what a trained policy proposes without changing it.
-
-    model_file
-        Optional SB3 .zip used as a warm start for new runs. It is
-        copied into the run directory, so a resume never depends on the
-        source path. Its algorithm must match `algorithm`.
+    Attributes:
+        policy: Learner name, stored uppercase: SAC, TD3 or DQN.
+        learning_rate: Optimizer learning rate.
+        batch_size: Transitions per gradient step.
+        buffer_size: Replay-buffer capacity in transitions.
+        learning_starts: Transitions collected before the first update.
+        learning_steps: Gradient steps per ``learn`` call.
+        reward_window: Run ``learn`` every N generations.
+        net_arch: Hidden layer widths of the MLP.
+        replay_buffer: Persist and restore the replay buffer.
+        device: Torch device string.
+        train: False freezes the policy and only evaluates actions.
+        model_file: Optional SB3 zip used as a warm start, resolved by
+            the config loader relative to the configuration file.
     """
 
-    algorithm:          str     = "sac"
-    learning_rate:      float   = 3.0e-4
-    batch_size:         int     = 64
-    buffer_size:        int     = 100_000
-    learning_starts:    int     = 100
-    step_scale:         float   = 0.1
-    replay_buffer:      bool    = True
-    device:             str     = "cpu"
-    train:              bool    = True
+    policy: str = "SAC"
+    learning_rate: float = 3.0e-4
+    batch_size: int = 32
+    buffer_size: int = 100_000
+    learning_starts: int = 8
+    learning_steps: int = 32
+    reward_window: int = 2
+    net_arch: tuple[int, ...] = (64, 64)
+    replay_buffer: bool = True
+    device: str = "cpu"
+    train: bool = True
+    model_file: str | None = None
 
-    net_arch:           tuple[int, ...] = (64, 64)
-    model_file:         str | None = None
+    def __post_init__(self) -> None:
+        """Validate and normalize the controller configuration.
+
+        A bad policy or network shape would otherwise surface only after
+        the first expensive generation. Normalizing here also means the
+        rest of the runner can compare policy ids without repeating
+        ``.upper()`` everywhere.
+
+        Steps:
+          1. Uppercase and validate the policy name.
+          2. Require a finite positive learning rate.
+          3. Require every size field to be a positive integer.
+          4. Require the replay buffer to hold at least one batch.
+          5. Normalize ``net_arch`` to a tuple of positive integers.
+          6. Validate the device and optional model path.
+        """
+        if not isinstance(self.policy, str):
+            raise ValueError("optimization.rl.policy must be a string")
+        policy = self.policy.upper()
+        if policy not in {"SAC", "TD3", "DQN"}:
+            raise ValueError(
+                "optimization.rl.policy must be one of SAC, TD3 or DQN"
+            )
+        object.__setattr__(self, "policy", policy)
+
+        if isinstance(self.learning_rate, bool) or not isinstance(
+            self.learning_rate, (int, float)
+        ):
+            raise ValueError(
+                "optimization.rl.learning_rate must be a number"
+            )
+        rate = float(self.learning_rate)
+        if not math.isfinite(rate) or rate <= 0.0:
+            raise ValueError(
+                "optimization.rl.learning_rate must be positive and finite"
+            )
+
+        sizes = {
+            "batch_size": self.batch_size,
+            "buffer_size": self.buffer_size,
+            "learning_starts": self.learning_starts,
+            "learning_steps": self.learning_steps,
+            "reward_window": self.reward_window,
+        }
+        for name, value in sizes.items():
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"optimization.rl.{name} must be an integer"
+                )
+            if value < 1:
+                raise ValueError(
+                    f"optimization.rl.{name} must be at least one"
+                )
+        if self.buffer_size < self.batch_size:
+            raise ValueError(
+                "optimization.rl.buffer_size must be at least "
+                "optimization.rl.batch_size"
+            )
+
+        try:
+            widths = tuple(self.net_arch)
+        except TypeError as exc:
+            raise ValueError(
+                "optimization.rl.net_arch must be a list or tuple of "
+                "positive integers"
+            ) from exc
+        if not widths:
+            raise ValueError(
+                "optimization.rl.net_arch must contain at least one layer"
+            )
+        normalized: list[int] = []
+        for width in widths:
+            if (
+                isinstance(width, bool)
+                or not isinstance(width, int)
+                or width < 1
+            ):
+                raise ValueError(
+                    "optimization.rl.net_arch entries must be positive "
+                    "integers"
+                )
+            normalized.append(width)
+        object.__setattr__(self, "net_arch", tuple(normalized))
+
+        if not isinstance(self.device, str) or not self.device:
+            raise ValueError(
+                "optimization.rl.device must be a non-empty string"
+            )
+        if not isinstance(self.replay_buffer, bool):
+            raise ValueError(
+                "optimization.rl.replay_buffer must be a boolean"
+            )
+        if not isinstance(self.train, bool):
+            raise ValueError("optimization.rl.train must be a boolean")
+        if self.model_file is not None and (
+            not isinstance(self.model_file, str) or not self.model_file
+        ):
+            raise ValueError(
+                "optimization.rl.model_file must be a non-empty string"
+            )
+
 
 @dataclass(frozen=True)
 class OptimizationConfig:
-    """Settings for the standard differential-evolution island model."""
+    """Settings for the island-based optimization run."""
 
     islands: int
     population_size: int
     generations: int
+    algorithm: str = "de"
+    rl: RLConfig = field(default_factory=RLConfig)
     differential_weight: float = 0.8
     crossover_rate: float = 0.9
     topology: str = "fully_connected"
@@ -188,7 +208,31 @@ class OptimizationConfig:
     migrant_handling: str = "preserve"
 
     def __post_init__(self) -> None:
-        """Validate differential-evolution settings."""
+        """Validate island, DE and algorithm settings.
+
+        The MVP supports pure DE runs and pure RL-meta-controller runs.
+        Mixed islands would need a per-island algorithm selector, a
+        different checkpoint schema and a migration rule between
+        dissimilar populations, so ``"mixed"`` is rejected explicitly
+        instead of failing later inside pygmo.
+        """
+        if not isinstance(self.algorithm, str):
+            raise ValueError(
+                "optimization.algorithm must be 'de' or 'rl'"
+            )
+        algorithm = self.algorithm.lower()
+        if algorithm not in {"de", "rl"}:
+            raise ValueError(
+                "optimization.algorithm must be 'de' or 'rl' "
+                "('mixed' is not part of the MVP)"
+            )
+        object.__setattr__(self, "algorithm", algorithm)
+
+        if not isinstance(self.rl, RLConfig):
+            raise ValueError(
+                "optimization.rl must be an RLConfig instance"
+            )
+
         if (
             self.islands < 1
             or self.population_size < 1
@@ -197,7 +241,7 @@ class OptimizationConfig:
             raise ValueError("optimization counts must be at least one")
         if self.population_size < 5:
             raise ValueError(
-                "optimization.population_size must be at least five for DE"
+                "optimization.population_size must be at least five"
             )
         if not 0.0 <= self.differential_weight <= 2.0:
             raise ValueError(
@@ -376,10 +420,43 @@ def _parse_optimization(raw: Any, base_dir: Path) -> OptimizationConfig | None:
         return None
     if not isinstance(raw, dict):
         raise ValueError("'optimization' must be a TOML table")
+
+    rl_raw = _expect_optional_table(raw, "rl")
+    policy = rl_raw.get("policy", "SAC")
+    if not isinstance(policy, str) or not policy:
+        raise ValueError(
+            "'optimization.rl.policy' must be a non-empty string"
+        )
+    device = rl_raw.get("device", "cpu")
+    if not isinstance(device, str) or not device:
+        raise ValueError(
+            "'optimization.rl.device' must be a non-empty string"
+        )
+    model_file = _expect_optional_model_path(rl_raw, base_dir)
+
+    rl = RLConfig(
+        policy=policy,
+        learning_rate=_expect_float(
+            rl_raw, "learning_rate", 3.0e-4
+        ),
+        batch_size=_expect_int(rl_raw, "batch_size", 32),
+        buffer_size=_expect_int(rl_raw, "buffer_size", 100_000),
+        learning_starts=_expect_int(rl_raw, "learning_starts", 8),
+        learning_steps=_expect_int(rl_raw, "learning_steps", 32),
+        reward_window=_expect_int(rl_raw, "reward_window", 2),
+        net_arch=_expect_net_arch(rl_raw, "net_arch", (64, 64)),
+        replay_buffer=_expect_bool(rl_raw, "replay_buffer", True),
+        device=device,
+        train=_expect_bool(rl_raw, "train", True),
+        model_file=model_file,
+    )
+
     return OptimizationConfig(
         islands=_expect_positive_int(raw, "islands", 1),
         population_size=_expect_positive_int(raw, "population_size", 8),
         generations=_expect_positive_int(raw, "generations", 1),
+        algorithm=str(raw.get("algorithm", "de")),
+        rl=rl,
         differential_weight=float(raw.get("differential_weight", 0.8)),
         crossover_rate=float(raw.get("crossover_rate", 0.9)),
         topology=str(raw.get("topology", "fully_connected")),
@@ -389,6 +466,85 @@ def _parse_optimization(raw: Any, base_dir: Path) -> OptimizationConfig | None:
         ),
         migrant_handling=str(raw.get("migrant_handling", "preserve")),
     )
+
+
+def _expect_bool(
+    raw: dict[str, Any], name: str, default: bool
+) -> bool:
+    """Read a strict TOML boolean and reject integers and strings.
+
+    TOML has a native boolean type. Accepting ``1`` or ``"true"`` here
+    would hide a typo and change the meaning of a run checkpoint, so the
+    RL table gets a strict parser.
+    """
+    value = raw.get(name, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"'optimization.rl.{name}' must be a boolean")
+    return value
+
+
+def _expect_float(
+    raw: dict[str, Any], name: str, default: float
+) -> float:
+    """Read a finite numeric value without accepting booleans."""
+    value = raw.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"'optimization.rl.{name}' must be a number"
+        )
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(
+            f"'optimization.rl.{name}' must be finite"
+        )
+    return number
+
+
+def _expect_int(
+    raw: dict[str, Any], name: str, default: int
+) -> int:
+    """Read an integer field and reject floats, strings and booleans."""
+    value = raw.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"'optimization.rl.{name}' must be an integer"
+        )
+    return value
+
+
+def _expect_net_arch(
+    raw: dict[str, Any], name: str, default: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Read the hidden-layer sizes as a TOML array of positive ints."""
+    value = raw.get(name, list(default))
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(
+            f"'optimization.rl.{name}' must be a list or tuple of "
+            "positive integers"
+        )
+    entries: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            raise ValueError(
+                f"'optimization.rl.{name}' entries must be positive "
+                "integers"
+            )
+        entries.append(item)
+    return tuple(entries)
+
+
+def _expect_optional_model_path(
+    raw: dict[str, Any], base_dir: Path
+) -> str | None:
+    """Resolve an optional warm-start policy path relative to the config."""
+    value = raw.get("model_file")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            "'optimization.rl.model_file' must be a non-empty string"
+        )
+    return str(_resolve_path(base_dir, value).resolve())
 
 
 def _expect_optional_seed(raw: dict[str, Any]) -> int | None:
