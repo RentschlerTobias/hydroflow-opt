@@ -62,7 +62,6 @@ def decode_action(
     the caller's array, so `+=` would silently move an individual stored
     in the population.
     """
-
     action_array = np.asarray(action, dtype=float)
     parent_x_array = np.asarray(parent_x, dtype=float)
     lb_array = np.asarray(lb, dtype=float)
@@ -123,7 +122,6 @@ def reward_from_objective(
     the objective scale, and a constant offset would dominate the
     Q-values without changing the ranking.
     """
-
     if not math.isfinite(fitness_new) or fitness_new >= penalty / 2:
         return -reward_clip
 
@@ -222,7 +220,6 @@ class DesignEnv(Env):
          10. Create an empty `candidates` list. The UDA reads it after
              the episodes to build the next generation.
         """
-
         super().__init__()
 
         lb_array = np.array(lb, dtype=float)
@@ -419,7 +416,6 @@ class DesignEnv(Env):
         signals. SB3 ignores info. Watch them over generations: if many
         proposals hit the bounds, sigma is too large.
         """
-
         width = self.ub - self.lb
         action_array = np.asarray(action, dtype=float)
 

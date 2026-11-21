@@ -1,0 +1,28 @@
+[run]
+directory = "runs/rl_quadratic"
+scratch_directory = "runs/rl_quadratic/scratch"
+
+[case]
+name = "quadratic"
+
+[resources]
+available_cpus = 2
+concurrent_evaluations = 2
+mpi_ranks = 1
+threads_per_rank = 1
+
+[optimization]
+islands = 2
+population_size = 5
+generations = 3
+seed = 42
+algorithm = "rl"
+
+[optimization.rl]
+policy = "SAC"
+net_arch = [16, 16]
+batch_size = 8
+buffer_size = 1000
+learning_starts = 1
+learning_steps = 4
+reward_window = 1

@@ -87,7 +87,6 @@ def _new_model(spec: RLSpec, env: DesignEnv, seed: int) -> Any:
       4. For PPO pass n_steps and a batch_size no larger than n_steps.
       5. Use verbose=0 and the given seed.
     """
-
     classes: dict[str, Any] = _import_sb3()
     algo = spec.algo.lower()
 
@@ -141,7 +140,6 @@ def _load_or_create_model(
          the buffer file exists, load the replay buffer.
       3. Otherwise create a new model with _new_model.
     """
-
     classes: dict[str, Any] = _import_sb3()
     algo = spec.algo.lower()
 
@@ -234,10 +232,10 @@ def _replace_offspring(
     if any(index < 0 or index >= size for index in parent_indices):
         raise RuntimeError("an RL generation produced an invalid parent")
 
-    offspring = dict(zip(parent_indices, candidates))
+    offspring = dict(zip(parent_indices, candidates, strict=True))
     result = pg.population(pop.problem, 0)
     for index, (x, fitness) in enumerate(
-        zip(pop.get_x(), pop.get_f())
+        zip(pop.get_x(), pop.get_f(), strict=True)
     ):
         proposal = offspring[index]
         if proposal[1][0] < fitness[0]:
@@ -371,7 +369,9 @@ class RLProposalUDA:
             spec = replace(spec, n_steps=len(pop))
 
         lb, ub = pop.problem.get_bounds()
-        parents = list(zip(pop.get_x(), pop.get_f()[:, 0]))
+        parents = list(
+            zip(pop.get_x(), pop.get_f()[:, 0], strict=True)
+        )
         env = DesignEnv(
             evaluate=pop.problem.fitness,
             lb=lb,
