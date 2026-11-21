@@ -1,8 +1,8 @@
 """Learned optimization for hydroflow-opt.
 
 ``proposal`` contains the guided per-individual design-proposal
-implementation (SAC/TD3 + pygmo UDA). The island-level meta-controller
-is added in the next step under ``env``, ``controller`` and ``islands``.
+implementation (SAC/TD3 + pygmo UDA). ``env``, ``islands`` and
+``controller`` implement the off-policy island meta-controller.
 """
 from __future__ import annotations
 

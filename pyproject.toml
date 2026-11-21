@@ -53,6 +53,10 @@ tests = [
     "pytest",
     "pytest-cov",
 ]
+rl = [
+    "stable-baselines3",
+    "gymnasium",
+]
 
 
 [project.scripts]
