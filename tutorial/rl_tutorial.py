@@ -11,9 +11,8 @@ from pathlib import Path
 import numpy as np
 import pygmo as pg
 
-from hydroflow_opt.rl import (
-    RLProposalUDA,
-    RLSpec,
+from hydroflow_opt.rl import RLProposalUDA, RLSpec
+from hydroflow_opt.rl.proposal import (
     _collect_proposals,
     _load_or_create_model,
     _model_paths,

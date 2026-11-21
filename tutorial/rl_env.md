@@ -14,7 +14,7 @@ step(a)  -> ein Design x, eine Zielfunktionsauswertung f(x), ein Reward
 ```
 
 Damit ist das Modul unabhängig von pygmo, SB3 und dem Framework testbar.
-Später verbindet `RLProposalUDA` in `rl.py` diese Umgebung mit einer
+Später verbindet `RLProposalUDA` in `rl/proposal.py` diese Umgebung mit einer
 `pg.population`.
 
 ## Datenfluss

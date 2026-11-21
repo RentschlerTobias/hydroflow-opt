@@ -16,7 +16,7 @@ besser ist (Eins-zu-eins-Selektion).
 
 | Datei | Inhalt |
 |---|---|
-| `src/hydroflow_opt/rl.py` | `RLSpec`, SB3-Lebenszyklus, UDA |
+| `src/hydroflow_opt/rl/proposal.py` | `RLSpec`, SB3-Lebenszyklus, UDA |
 | `src/hydroflow_opt/rl_env.py` | `DesignEnv` (fertig) |
 | `tutorial/rl_tutorial.py` | Iron-Bloecke 1-10 |
 | `tutorial/rl.md` | diese Datei |
