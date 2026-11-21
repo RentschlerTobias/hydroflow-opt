@@ -9,6 +9,7 @@ overview
 execution-model
 node-local-scratch
 optimization
+rl-benchmark
 writing-plugins
 configuration
 output-layout
