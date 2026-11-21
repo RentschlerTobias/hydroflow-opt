@@ -37,6 +37,143 @@ class ExecutionConfig:
 
 
 @dataclass(frozen=True)
+class DEConfig:
+    """
+    Settings for the differential-evolution optimizer
+    DE is the default and the only algorithm that needs no optional
+    dependency. It mutates a base vector with the weighted difference
+    of two population members and crosses the result with the target.
+
+    differential_weight (F)
+    Mutation scale in [0, 2], usually 0.5 to 1.0. Small values make
+    short, cautious steps and converge slowly; large values take
+    long steps that explore faster but can jump out of a good basin.
+    Above 1.0 the difference is amplified and the search becomes
+    aggressive.
+
+    crossover_rate (CR)
+    Probability that one component is taken from the mutant instead
+    of the target, in [0, 1]. 0 keeps the target, 1 replaces every
+    component (pure mutation). High values converge fast and lose
+    diversity; low values keep more of the parent and search more
+    locally.
+    """
+
+    differential_weight:    float = 0.8
+    crossover_rate:         float = 0.9
+
+@dataclass(frozen=True)
+class RLConfig:
+    """Settings for the reinforcement based optimization.
+
+    One RL island wraps every individual of its population in a
+    one-step Gymnasium environment, lets a Stable-Baselines3 policy
+    propose one design per individual, evaluates each proposal once,
+    and keeps the better of parent and proposal. The policy sees the
+    normalized design plus the scaled objective and predicts a delta
+    around the parent, scaled by step_scale and the box width.
+
+    Each generation evaluates exactly population_size designs, so an
+    RL island costs the same number of CFD runs as a DE island.
+
+    Which fields matter depends on the learner: SAC and TD3 use
+    batch_size, buffer_size, learning_starts and replay_buffer; PPO
+    uses only batch_size, capped at population_size.
+
+    algorithm
+        Learner class. All three act in continuous action spaces and
+        fit the Box action space of DesignEnv.
+
+        "sac" (default)
+            Soft Actor-Critic, off-policy. Learns from a replay buffer,
+            so every expensive evaluation is reused many times. The
+            best sample efficiency of the three, which matters when one
+            step is one CFD run. Costs a replay buffer in memory and on
+            disk; the stochastic policy needs no extra exploration
+            tuning. Use it unless there is a reason not to.
+
+        "td3"
+            Twin Delayed DDPG, off-policy and deterministic. Similar
+            sample efficiency to SAC and often sharper once it
+            converges, but more sensitive to hyperparameters and to its
+            exploration noise, and it can collapse on small buffers.
+            Use it for comparison when SAC plateaus.
+
+        "ppo"
+            Proximal Policy Optimization, on-policy. Very stable and
+            simple, but discards each rollout after the update, so it
+            needs far more environment steps. Here n_steps is fixed to
+            population_size, i.e. exactly one update per generation,
+            which is the least sample-efficient setting. Use it as a
+            baseline or when SAC and TD3 are unstable.
+
+    learning_rate
+        Step size of the optimizer. 3e-4 is the SB3 default. Lower is
+        slower but steadier; higher learns faster and can diverge.
+
+    batch_size
+        Transitions per gradient step for SAC and TD3. Should stay well
+        below buffer_size. PPO caps it at population_size.
+
+    buffer_size
+        Replay-buffer capacity in transitions for SAC and TD3. Must hold
+        at least several generations. Ignored by PPO.
+
+    learning_starts
+        Steps collected with a random policy before the first gradient
+        update, so the critic does not overfit the first few designs.
+        Should be at least batch_size; a multiple of population_size
+        keeps the warm-up aligned with generations.
+
+    net_arch
+        Hidden layer sizes of the MLP actor and critic. (64, 64) is
+        enough for about 30 normalized inputs. Wider layers cost CPU
+        time per update without buying accuracy when the budget is
+        dominated by CFD.
+
+    step_scale
+        Fraction of the box width that one unit of action may cover
+        (sigma in decode_action). 0.1 means at most +-10% of each
+        parameter range per proposal. Small values refine locally, large
+        values explore globally. Proposals are clipped to the bounds, so
+        a value that is too large shows up as many clipped designs.
+
+    replay_buffer
+        Persist and restore the SAC or TD3 replay buffer next to the
+        model. Needed for an exact off-policy resume; the file grows
+        with buffer_size. Ignored by PPO.
+
+    device
+        Torch device: "cpu" or "cuda" (optionally "cuda:N"). The network
+        is tiny, so CPU is usually as fast and leaves the GPU to CFD.
+        With "cuda" every RL island pins itself to one GPU by island
+        index.
+
+    train
+        False freezes the policy: proposals are still evaluated, but no
+        gradient step is taken. Useful for ablations and for measuring
+        what a trained policy proposes without changing it.
+
+    model_file
+        Optional SB3 .zip used as a warm start for new runs. It is
+        copied into the run directory, so a resume never depends on the
+        source path. Its algorithm must match `algorithm`.
+    """
+
+    algorithm:          str     = "sac"
+    learning_rate:      float   = 3.0e-4
+    batch_size:         int     = 64
+    buffer_size:        int     = 100_000
+    learning_starts:    int     = 100
+    step_scale:         float   = 0.1
+    replay_buffer:      bool    = True
+    device:             str     = "cpu"
+    train:              bool    = True
+
+    net_arch:           tuple[int, ...] = (64, 64)
+    model_file:         str | None = None
+
+@dataclass(frozen=True)
 class OptimizationConfig:
     """Settings for the standard differential-evolution island model."""
 

@@ -200,40 +200,51 @@ def _save_model(
         model.save_replay_buffer(buffer_path)
 
 
-def _merge_population(
+def _replace_offspring(
     pop: pg.population,
     candidates: list[tuple[np.ndarray, list[float]]],
+    parent_indices: list[int],
 ) -> pg.population:
-    """Keep the best individuals from the old population and proposals.
+    """Replace a parent only when its own offspring is better.
 
-    Parents and proposals compete together, and the population size
-    stays constant. push_back with an explicit fitness does not evaluate
-    the problem again, so the one-evaluation-per-proposal invariant
-    stays intact.
+    One-to-one selection keeps every lineage alive: a good region
+    cannot take over slots that belong to other individuals, and a
+    proposal is judged against the individual it was derived from.
+
+    The guards are part of the budget invariant. Without them a change
+    in the SB3 rollout would silently pair a proposal with the wrong
+    parent.
 
     Steps:
-      1. Start from list(zip(pop.get_x(), pop.get_f())).
-      2. Append the candidates as (x, [fitness]).
-      3. Sort ascending by fitness[0] because we minimize.
-      4. Build a new pg.population(pop.problem, 0).
-      5. push_back(x, fitness) for the best len(pop) pairs.
-      6. Return the new population.
+      1. Require exactly len(pop) candidates and indices.
+      2. Require the indices to be unique and inside the population.
+      3. Build an empty pg.population(pop.problem, 0).
+      4. For each parent, push its offspring if f_offspring < f_parent,
+         otherwise the parent itself. push_back with an explicit fitness
+         does not evaluate the problem again.
+      5. Return the new population.
     """
     size = len(pop)
+    if len(candidates) != size or len(parent_indices) != size:
+        raise RuntimeError(
+            "an RL generation must evaluate every individual exactly once"
+        )
+    if len(set(parent_indices)) != size:
+        raise RuntimeError("an RL generation produced duplicate parents")
+    if any(index < 0 or index >= size for index in parent_indices):
+        raise RuntimeError("an RL generation produced an invalid parent")
 
-    combined: list[tuple[np.ndarray, list[float]]] = [
-        (x, list(fitness))
-        for x, fitness in zip(pop.get_x(), pop.get_f())
-    ]
-    combined.extend(candidates)
-
-    combined.sort(key=lambda item: item[1][0])
-
-    merged = pg.population(pop.problem, 0)
-    for x, fitness in combined[:size]:
-        merged.push_back(x, fitness)
-
-    return merged
+    offspring = dict(zip(parent_indices, candidates))
+    result = pg.population(pop.problem, 0)
+    for index, (x, fitness) in enumerate(
+        zip(pop.get_x(), pop.get_f())
+    ):
+        proposal = offspring[index]
+        if proposal[1][0] < fitness[0]:
+            result.push_back(proposal[0], proposal[1])
+        else:
+            result.push_back(x, fitness)
+    return result
 
 
 def _collect_proposals(
@@ -247,7 +258,7 @@ def _collect_proposals(
 
     Steps:
       1. Remember how many candidates already exist.
-      2. Reset the environment to the champion observation.
+      2. Reset the environment to the first parent observation.
       3. For each of count steps, predict an action, evaluate it once
          and reset when the one-step episode terminates.
       4. Return the newly added candidates.
@@ -267,9 +278,10 @@ def _collect_proposals(
 class RLProposalUDA:
     """Evolve one population with a learned proposal policy.
 
-    One generation reads the island champion, proposes exactly
-    population_size designs through DesignEnv, merges them into the
-    population, and writes the updated model to disk.
+    One generation takes every individual as a parent, proposes exactly
+    one design per individual through DesignEnv, evaluates each proposal
+    once, and keeps the better of parent and proposal. The updated model
+    is written to disk.
 
     The object must stay picklable because pg.mp_island serializes it on
     every evolve call. Keep only the spec, paths, island index and seed
@@ -318,19 +330,23 @@ class RLProposalUDA:
     def evolve(self, pop: pg.population) -> pg.population:
         """Run one generation of learned design proposals.
 
+        Every individual is a parent exactly once. The environment
+        proposes one design per parent, evaluates it once, and
+        _replace_offspring keeps the better of parent and proposal.
+
         One call performs exactly len(pop) evaluations. The model file
         is the only persistent state; the UDA itself stays picklable.
 
         Steps:
           1. Import torch lazily and use one thread per worker.
           2. If the device is cuda, pin this island to one GPU.
-          3. Read the bounds from the population problem.
-          4. Build a DesignEnv around the island champion.
+          3. Read the bounds and the current population.
+          4. Build a DesignEnv with every individual as a parent.
           5. Load or create the model.
-          6. Train for len(pop) steps or collect proposals only.
-          7. Merge the old population and the proposals.
+          6. Train len(pop) steps or collect proposals only.
+          7. Replace a parent only when its own offspring is better.
           8. Save the model and, if enabled, the replay buffer.
-          9. Return the merged population.
+          9. Return the new population.
 
         The budget invariant is exact: exactly len(pop) calls to
         pop.problem.fitness per generation. Do not call evaluate
@@ -355,12 +371,12 @@ class RLProposalUDA:
             spec = replace(spec, n_steps=len(pop))
 
         lb, ub = pop.problem.get_bounds()
+        parents = list(zip(pop.get_x(), pop.get_f()[:, 0]))
         env = DesignEnv(
             evaluate=pop.problem.fitness,
             lb=lb,
             ub=ub,
-            base_x=pop.champion_x,
-            base_f=float(pop.champion_f[0]),
+            parents=parents,
             sigma=spec.step_scale,
         )
 
@@ -381,7 +397,11 @@ class RLProposalUDA:
         else:
             candidates = _collect_proposals(model, env, len(pop))
 
-        merged = _merge_population(pop, candidates)
+        new_population = _replace_offspring(
+            pop,
+            candidates,
+            env.parent_indices[-len(candidates):],
+        )
 
         _save_model(
             model,
@@ -390,4 +410,4 @@ class RLProposalUDA:
             save_buffer=spec.replay_buffer,
         )
 
-        return merged
+        return new_population
